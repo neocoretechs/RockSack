@@ -1,0 +1,1 @@
+java -classpath \Progra~1\apache\apache-tomcat\lib\RockSack.jar;\Progra~1\apache\apache-tomcat\lib\rocksdbjni-9.10.0-win64.jar;C:\Users\jg\workspace\RockSack\build;C:\users\jg\workspace\test\JarClassLoader.jar com.neocoretechs.rocksack.ClassTool %1

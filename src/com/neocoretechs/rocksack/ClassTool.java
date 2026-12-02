@@ -1,29 +1,47 @@
 package com.neocoretechs.rocksack;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
-import java.io.File;
-import java.io.FileReader;
-import java.io.FileWriter;
-import java.io.IOException;
-import java.io.ObjectStreamClass;
-import java.net.URL;
-import java.net.URLClassLoader;
-
-import java.nio.file.FileAlreadyExistsException;
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.net.URI;
 import java.nio.file.Files;
-import java.nio.file.Paths;
-
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
-import javax.tools.Diagnostic;
+import javax.lang.model.element.TypeElement;
+import javax.lang.model.element.VariableElement;
+import javax.lang.model.type.TypeMirror;
+import javax.lang.model.element.AnnotationMirror;
+import javax.lang.model.element.Element;
+import javax.lang.model.element.ElementKind;
+import javax.lang.model.element.ExecutableElement;
+import javax.lang.model.element.Modifier;
+
 import javax.tools.DiagnosticCollector;
+import javax.tools.FileObject;
+import javax.tools.ForwardingJavaFileManager;
 import javax.tools.JavaCompiler;
+import javax.tools.JavaFileManager;
 import javax.tools.JavaFileObject;
+import javax.tools.SimpleJavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
+
+import com.sun.source.tree.ClassTree;
+import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.Tree;
+import com.sun.source.tree.VariableTree;
+import com.sun.source.tree.MethodTree;
+
+import com.sun.source.util.Trees;
+import com.sun.source.util.JavacTask;
+import com.sun.source.util.SourcePositions;
+import com.sun.source.util.TreePath;
 /**
  * Class to use annotation tooling for RockSack to generate the necessary fields and methods for
  * storage and retrieval under the java.lang.Comparable interface as used throughout the language.
@@ -31,479 +49,292 @@ import javax.tools.ToolProvider;
  * {@link CompareAndSerialize} annotation to designate the class as toolable. The {@link ComparisonOrderField} and
  * {@link ComparisonOrderMethod}.We generate compareTo method and Serializable interface
  * implementation with SerialUID. No modifications will affect the operation of the original class.
- * The original class will be backed up as [OriginalClassName].bak before modification.
  * {@link com.neocoretechs.rocksack.test.TestTooling1}
  * {@link com.neocoretechs.rocksack.test.TestTooling2}
- * TODO: check to see if class extends class that implements compareTo, then call superclass compareTo if we
- * need to add Comparable interface.
  * If we generate a serialVersionUID we add a default constructor as well.<p>
  * Command line is java -cp rockcksdb.jar;rocksack.jar com.neocoretechs.rocksack.ClassTool yourjavaclass.java
  * <p>
- * You also need the correct directory structure to match your package naming convention as the tool relies on runtime
- * compilation of the source java. Easy way is to call your package com, create com directory, then specify com/yourjavaclass.java on
- * the command line. Later, change your package name. After running the tool you should see your original
- * source as yourjavaclass.java.bak, the modified class as yourjavaclass.java, and the associated class files from runtime
- * compilation process.
+ * The output source and classfile will mirror the directory structure of the input based on the current directory. 
  * @author Jonathan Groff Copyright (C) NeoCoreTechs 2023
  *
  */
 public class ClassTool {
-	private static boolean DEBUG = false;
-	private static int classLine = -1; // location of space after class space name decl
-	private static int classPosEnd = -1; // location of curly at end of class decl
 
-	private static int serialVerLine = -1;
-	private static int serialVerPos = -1;
-	private static int lineLast = -1; // location of last { line
-	private static String pack;
-	private static int packLine = 0;
-	static int cnt = 0;
+	record KeyTarget(String expr, TypeMirror type, int order, int declIndex) {}
+	record FieldInfo(String name, TypeMirror type) {}
 
-	private static List<String> fileLines = new ArrayList<String>();
-	/**
-	 * Must declare extends BEFORE implements.
-	 * @param args
-	 * @throws InstantiationException
-	 * @throws IllegalAccessException
-	 * @throws ClassNotFoundException
-	 * @throws IllegalArgumentException
-	 * @throws IOException
-	 */
-	public static void main(String[] args) throws InstantiationException, IllegalAccessException, ClassNotFoundException, IllegalArgumentException, IOException {
-		classLine = -1; // location of space after class space name decl
-		classPosEnd = -1; // location of curly at end of class decl
-		serialVerLine = -1;
-		serialVerPos = -1;
-		lineLast = -1; // location of last { line
-		//cnt = 0;
-		//
-		readLines(args[0]);
-		postprocess();
-		if(DEBUG)
-			debugParse();
-		// write backup of original
-		try {
-			Files.copy(Paths.get(args[0]),Paths.get(args[0]+".bak"));
-		} catch(FileAlreadyExistsException fie) {
-			System.out.println("Backup file already exists, will not overwrite");
-			return;
-		}
-		writeLines(args[0]); // write intermediate without package, but import all package elements
-		Class targetClass = compile(args[0]);
-		Class<?>[] interfaces = targetClass.getInterfaces();
-		//boolean hasSerializable = false;
-		boolean hasExternalizable = false;
-		boolean hasComparable = false;
-		for(Class c: interfaces) {
-			if(DEBUG)
-				System.out.println("Interface:"+c);
-			if(c.equals(java.lang.Comparable.class))
-				hasComparable = true;
-			else
-				//if(c.equals(java.io.Serializable.class))
-					//hasSerializable = true;
-				if(c.equals(java.io.Externalizable.class))	
-					hasExternalizable = true;
-		}
-		Class<?> superclass = targetClass.getSuperclass();
-		if(DEBUG)
-			System.out.println("Compiled instance:"/*"+classToTool*/+" of class:"+targetClass+" superclass:"+superclass);
-		// see if we need to create Externalizable interface tooling
-		String newImpl;
-		if(interfaces.length == 0) {
-			if(DEBUG)
-				System.out.println("NO detected 'implements'. class line "+classLine);
-			// no implements
-			// no extends? put implements directly above class line end decl
-			newImpl = fileLines.get(classLine).substring(0,classPosEnd)+
-					//" implements java.io.Serializable,java.lang.Comparable"
-					" implements java.io.Externalizable,java.lang.Comparable"+
-					fileLines.get(classLine).substring(classPosEnd);
-			generateCompareTo(args[0], targetClass, newImpl);
-		} else {
-			if(DEBUG)
-				System.out.println("Detected interfaces, class line "+classLine);
-			if(/*!hasSerializable*/hasExternalizable && !hasComparable) {
-				// implements, but not our interfaces
-				if(DEBUG)
-					System.out.println("Detected interfaces, but not required interfaces.");
-				newImpl = fileLines.get(classLine).substring(0,classPosEnd)+
-						//",java.io.Serializable,java.lang.Comparable"
-						",java.io.Externalizable,java.lang.Comparable"+
-						fileLines.get(classLine).substring(classPosEnd);
-				if(DEBUG)
-					System.out.println("New impl:"+newImpl);
-				generateCompareTo(args[0], targetClass, newImpl);
-			} else {
-				if(/*!hasSerializable*/hasExternalizable) {
-					// implements, but not Serializable, has compareTo
-					if(DEBUG)
-						//System.out.println("Detected interfaces, but not with Serializable interface.");
-						System.out.println("Detected interfaces, but not with Externalizable interface.");
-					newImpl = fileLines.get(classLine).substring(0,classPosEnd)+
-							/*",java.io.Serializable"+*/
-							",java.io.Externalizable"+
-							fileLines.get(classLine).substring(classPosEnd);
-					if(DEBUG)
-						System.out.println("New impl:"+newImpl);
-					fileLines.set(classLine, newImpl);
-				} else {
-					if(!hasComparable) {
-						// implements but no Comparable, add compareTo
-						if(DEBUG)
-							System.out.println("Detected interfaces, but not with Comparable interface.");
-						// implements, but not our Comparable
-						newImpl = fileLines.get(classLine).substring(0,classPosEnd)+
-								",java.lang.Comparable"+
-								fileLines.get(classLine).substring(classPosEnd);
-						if(DEBUG)
-							System.out.println("New impl:"+newImpl);
-						generateCompareTo(args[0], targetClass, newImpl);
+	public static void processFile(Path sourceFile, Path outSrcDir, Path outClassDir) throws Exception {
+		String rawSource = Files.readString(sourceFile);
+		JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+		DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+		StandardJavaFileManager stdManager = compiler.getStandardFileManager(diagnostics, null, null);
+
+		// Include current classpath so @CompareAndSerialize, etc. resolve during analyze()
+		List<String> options = List.of("--release", "25", "-classpath", System.getProperty("java.class.path"));
+		JavaFileObject fileObj = stdManager.getJavaFileObjects(sourceFile).iterator().next();
+
+		JavacTask task = (JavacTask) compiler.getTask(null, stdManager, diagnostics, options, null, List.of(fileObj));
+		CompilationUnitTree unit = task.parse().iterator().next();
+		task.analyze();
+
+		Trees trees = Trees.instance(task);
+		SourcePositions positions = trees.getSourcePositions();
+
+		String pkgName = unit.getPackageName() != null ? unit.getPackageName().toString() : "";
+		StringBuilder rewritten = new StringBuilder(rawSource);
+
+		for (Tree typeDecl : unit.getTypeDecls()) {
+			if (!(typeDecl instanceof ClassTree clazz)) continue;
+
+			TypeElement classElem = (TypeElement) trees.getElement(TreePath.getPath(unit, clazz));
+			if (classElem == null || !hasAnnotation(classElem, CompareAndSerialize.class.getName())) {
+				continue;
+			}
+
+			String simpleName = clazz.getSimpleName().toString();
+			List<KeyTarget> keys = new ArrayList<>();
+			List<FieldInfo> serializableFields = new ArrayList<>();
+			boolean hasNoArgCtor = false;
+			int declCounter = 0;
+
+			for (Tree member : clazz.getMembers()) {
+				TreePath memberPath = TreePath.getPath(unit, member);
+				Element elem = trees.getElement(memberPath);
+				if (elem == null) continue;
+
+				if (member instanceof VariableTree varTree && elem instanceof VariableElement fieldElem) {
+					Set<Modifier> mods = fieldElem.getModifiers();
+					if (!mods.contains(Modifier.STATIC) && !mods.contains(Modifier.TRANSIENT)) {
+						serializableFields.add(new FieldInfo(fieldElem.getSimpleName().toString(), fieldElem.asType()));
 					}
-					// all tooling was already complete, but check for serial version UID
+					Integer order = getAnnotationOrder(fieldElem, ComparisonOrderField.class.getName());
+					if (order != null) {
+						keys.add(new KeyTarget(fieldElem.getSimpleName().toString(), fieldElem.asType(), order, declCounter++));
+					}
+				} else if (member instanceof MethodTree methodTree && elem instanceof ExecutableElement execElem) {
+					if (execElem.getKind() == ElementKind.CONSTRUCTOR && execElem.getParameters().isEmpty()) {
+						hasNoArgCtor = true;
+					}
+					Integer order = getAnnotationOrder(execElem, ComparisonOrderMethod.class.getName());
+					if (order != null) {
+						keys.add(new KeyTarget(execElem.getSimpleName().toString() + "()", execElem.getReturnType(), order, declCounter++));
+					}
 				}
 			}
-		}
-		writeLines(args[0]);
 
-		// compile new class
-		//classToTool = compile(args[0]);
-		//targetClass = classToTool.getClass();
-		displayFileLines();
-		targetClass = compile(args[0]);
-		if(DEBUG)
-			System.out.println("New Compiled instance:"+/*classToTool+*/" of class:"+targetClass);
-		// Now we can insert serialVersionUID since we have a guaranteed serializable class
-	    ObjectStreamClass objectstreamclass = ObjectStreamClass.lookup(targetClass);
-		// we may have to generate default constructor
-		if(objectstreamclass == null) {
-			generateDefaultCtor(targetClass);
-			writeLines(args[0]);
-			displayFileLines();
-			targetClass = compile(args[0]);
-			objectstreamclass = ObjectStreamClass.lookup(targetClass); // try again to generate serialversionuid with default ctor in place
+			// Sort by explicit order(), breaking ties (such as default 0) by declaration order
+			keys.sort(Comparator.comparingInt(KeyTarget::order).thenComparingInt(KeyTarget::declIndex));
+
+			// Calculate insertion points (apply bottom-to-top to preserve offsets)
+			long classEnd = positions.getEndPosition(unit, clazz);
+			int bodyInsertPos = (int) classEnd - 1;
+
+			int classStart = (int) positions.getStartPosition(unit, clazz);
+			int openBracePos = rawSource.indexOf('{', classStart);
+
+			String generatedBody = generateMethods(simpleName, keys, serializableFields, !hasNoArgCtor);
+
+			// 1. Insert generated fields, constructors, and methods before closing '}'
+			rewritten.insert(bodyInsertPos, "\n" + generatedBody + "\n");
+
+			// 2. Insert interfaces before opening '{'
+			String implClause = clazz.getImplementsClause().isEmpty()
+					? " implements Comparable<" + simpleName + ">, java.io.Externalizable "
+							: ", Comparable<" + simpleName + ">, java.io.Externalizable ";
+			rewritten.insert(openBracePos, implClause);
 		}
-		if(serialVerLine == -1) {
-			String serialVer = InstrumentClass.resolveClass(objectstreamclass);
-			if(DEBUG)
-				System.out.println("Generated Serial UID="+serialVer);
-			fileLines.add(classLine+1, serialVer);
-			writeLines(args[0]);
-		}
-		// replace package decl
-		fileLines.set(packLine, pack);
-		writeLines(args[0]);
-		System.out.println("Tooling complete, backup of original source file is in "+args[0]+".bak");
-	}
-	
-	private static void generateDefaultCtor(Class targetClass) {
-		StringBuilder defCtor = new StringBuilder("\tpublic ");
-		defCtor.append(targetClass.getSimpleName());
-		defCtor.append("() {}\r\n");
-		findLastLine();
-		fileLines.add(lineLast, defCtor.toString());
+
+		String finalSource = rewritten.toString();
+		String fullClassName = pkgName.isEmpty() ? sourceFile.getFileName().toString().replace(".java", "")
+				: pkgName + "." + sourceFile.getFileName().toString().replace(".java", "");
+
+		// Backup original file as .bak
+		Files.copy(sourceFile, sourceFile.resolveSibling(sourceFile.getFileName() + ".bak"), StandardCopyOption.REPLACE_EXISTING);
+
+		// Compile rewritten source in-memory and persist both .java and .class
+		compileAndSave(compiler, stdManager, fullClassName, finalSource, outSrcDir, outClassDir);
 	}
 
-	private static void displayFileLines() {
-		cnt = 0;
-		fileLines.forEach(e->{
-			if(!e.endsWith("\r\n"))
-				System.out.println(++cnt+":"+e);
-			else
-				System.out.print(++cnt+":"+e);
-		});
+	private static String generateMethods(String className, List<KeyTarget> keys, List<FieldInfo> fields, boolean addNoArgCtor) {
+		StringBuilder sb = new StringBuilder();
+		sb.append("    private static final long serialVersionUID = 1L;\n\n");
+
+		if (addNoArgCtor) {
+			sb.append("    public ").append(className).append("() {}\n\n");
+		}
+
+		// compareTo
+		sb.append("    @Override\n    public int compareTo(").append(className).append(" o) {\n");
+		sb.append("        if (o == null) return 1;\n");
+		sb.append("        int c;\n");
+		for (KeyTarget k : keys) {
+			sb.append("        c = ").append(generateComparisonExpr(k)).append(";\n");
+			sb.append("        if (c != 0) return c;\n");
+		}
+		sb.append("        return 0;\n    }\n\n");
+
+		// writeExternal
+		sb.append("    @Override\n    public void writeExternal(java.io.ObjectOutput out) throws java.io.IOException {\n");
+		for (FieldInfo f : fields) {
+			sb.append("        ").append(generateWriteStmt(f)).append("\n");
+		}
+		sb.append("    }\n\n");
+
+		// readExternal
+		sb.append("    @Override\n    public void readExternal(java.io.ObjectInput in) throws java.io.IOException, ClassNotFoundException {\n");
+		for (FieldInfo f : fields) {
+			sb.append("        ").append(generateReadStmt(f)).append("\n");
+		}
+		sb.append("    }");
+
+		return sb.toString();
 	}
-	
-	private static void generateCompareTo(String javaFile, Class targetClass, String newImpl) throws IllegalArgumentException, IllegalAccessException, IOException {
-		if(DEBUG)
-			System.out.println("Setting class line "+classLine+" with newImpl:"+newImpl);
-		fileLines.set(classLine, newImpl);
-		// if we have method already, dont duplicate it
-		try {
-			targetClass.getMethod("compareTo", Object.class);
-			if(DEBUG) {
-				System.out.println("** WARNING compareTo method already declared");
+
+	private static String generateComparisonExpr(KeyTarget k) {
+		return switch (k.type().getKind()) {
+		case INT -> "Integer.compare(this." + k.expr() + ", o." + k.expr() + ")";
+		case LONG -> "Long.compare(this." + k.expr() + ", o." + k.expr() + ")";
+		case DOUBLE -> "Double.compare(this." + k.expr() + ", o." + k.expr() + ")";
+		case FLOAT -> "Float.compare(this." + k.expr() + ", o." + k.expr() + ")";
+		case BOOLEAN -> "Boolean.compare(this." + k.expr() + ", o." + k.expr() + ")";
+		case SHORT -> "Short.compare(this." + k.expr() + ", o." + k.expr() + ")";
+		case BYTE -> "Byte.compare(this." + k.expr() + ", o." + k.expr() + ")";
+		case CHAR -> "Character.compare(this." + k.expr() + ", o." + k.expr() + ")";
+		default -> "java.util.Objects.compare(this." + k.expr() + ", o." + k.expr()
+		+ ", java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()))";
+		};
+	}
+
+	private static String generateWriteStmt(FieldInfo f) {
+		return switch (f.type().getKind()) {
+		case INT -> "out.writeInt(this." + f.name() + ");";
+		case LONG -> "out.writeLong(this." + f.name() + ");";
+		case DOUBLE -> "out.writeDouble(this." + f.name() + ");";
+		case FLOAT -> "out.writeFloat(this." + f.name() + ");";
+		case BOOLEAN -> "out.writeBoolean(this." + f.name() + ");";
+		case SHORT -> "out.writeShort(this." + f.name() + ");";
+		case BYTE -> "out.writeByte(this." + f.name() + ");";
+		case CHAR -> "out.writeChar(this." + f.name() + ");";
+		default -> "out.writeObject(this." + f.name() + ");";
+		};
+	}
+
+	private static String generateReadStmt(FieldInfo f) {
+		return switch (f.type().getKind()) {
+		case INT -> "this." + f.name() + " = in.readInt();";
+		case LONG -> "this." + f.name() + " = in.readLong();";
+		case DOUBLE -> "this." + f.name() + " = in.readDouble();";
+		case FLOAT -> "this." + f.name() + " = in.readFloat();";
+		case BOOLEAN -> "this." + f.name() + " = in.readBoolean();";
+		case SHORT -> "this." + f.name() + " = in.readShort();";
+		case BYTE -> "this." + f.name() + " = in.readByte();";
+		case CHAR -> "this." + f.name() + " = in.readChar();";
+		default -> "this." + f.name() + " = (" + f.type().toString() + ") in.readObject();";
+		};
+	}
+
+	private static boolean hasAnnotation(Element elem, String fqcn) {
+		return elem.getAnnotationMirrors().stream()
+				.anyMatch(am -> ((TypeElement) am.getAnnotationType().asElement()).getQualifiedName().contentEquals(fqcn));
+	}
+
+
+	private static Integer getAnnotationOrder(Element elem, String fqcn) {
+		for (AnnotationMirror am : elem.getAnnotationMirrors()) {
+			if (((TypeElement) am.getAnnotationType().asElement()).getQualifiedName().contentEquals(fqcn)) {
+				for (var entry : am.getElementValues().entrySet()) {
+					if (entry.getKey().getSimpleName().contentEquals("order")) {
+						return (Integer) entry.getValue().getValue();
+					}
+				}
+				return 0; // Default value when order is omitted
 			}
-		} catch (NoSuchMethodException | SecurityException e) {
-			InstrumentClass instrument = new InstrumentClass();
-			// return with compareTo statement constructed
-			// If we dont implement Comparable, but superclass does, call superclass compareTo in our new method
-			List<String> compareToStatement = instrument.process(javaFile, targetClass, Comparable.class.isAssignableFrom(targetClass));
-			findLastLine();
-			if(DEBUG)
-				System.out.println("Inserting compareTo @ last line of class decl (EOF):"+lineLast);
-			fileLines.addAll(lineLast, compareToStatement);
 		}
+		return null;
+	}
+	private static void compileAndSave(JavaCompiler compiler, StandardJavaFileManager stdManager,
+			String fullClassName, String finalSource,
+			Path outSrcDir, Path outClassDir) throws Exception {
+		DiagnosticCollector diagnostics = new DiagnosticCollector<>();
+		Map<String, ByteArrayOutputStream> bytecodeMap = new HashMap<>();
+		JavaFileManager memManager = new ForwardingJavaFileManager<>(stdManager) {
+			@Override
+			public JavaFileObject getJavaFileForOutput(Location loc, String name, JavaFileObject.Kind kind, FileObject sibling) {
+				ByteArrayOutputStream baos = new ByteArrayOutputStream();
+				bytecodeMap.put(name, baos);
+				return new SimpleJavaFileObject(URI.create("mem:///" + name.replace('.', '/') + kind.extension), kind) {
+					@Override
+					public OutputStream openOutputStream() { return baos; }
+				};
+			}
+		};
+		JavaFileObject srcObj = new SimpleJavaFileObject(
+				URI.create("string:///" + fullClassName.replace('.', '/') + ".java"), JavaFileObject.Kind.SOURCE) {
+			@Override
+			public CharSequence getCharContent(boolean ignoreEncodingErrors) { return finalSource; }
+		};
+		List options = List.of("--release", "25", "-classpath", System.getProperty("java.class.path"));
+		if (!compiler.getTask(null, memManager, diagnostics, options, null, List.of(srcObj)).call()) {
+			throw new RuntimeException("Compilation failed:\n" + diagnostics.getDiagnostics());
+		}
+		Path javaOut = outSrcDir.resolve(fullClassName.replace('.', '/') + ".java");
+		Files.createDirectories(javaOut.getParent());
+		Files.writeString(javaOut, finalSource);
+		for (var entry : bytecodeMap.entrySet()) {
+			Path classOut = outClassDir.resolve(entry.getKey().replace('.', '/') + ".class");
+			Files.createDirectories(classOut.getParent());
+			Files.write(classOut, entry.getValue().toByteArray());
+		}
+	}
+
+	public static void main(String[] args) throws Exception {
+		Path file = Path.of(args[0]);
+		Path outSrcDir = file.getParent();
+		processFile(file, outSrcDir, outSrcDir);
 		
 	}
-
-	private static void debugParse() {
-	System.out.println(
-	 classLine+"= class decl line \r\n"+
-	 classPosEnd+"= end position of class decl \r\n"+
-	 serialVerLine+"= serialVersionUID line\r\n");
-	}
-	/**
-	 * Set all static vars that indicate positions of parsed entities of interest.
-	 * We will parse until the first occurrence of "{" indicating end of class decl
-	 * @param javaFile
-	 * @throws IOException
-	 * @throws IllegalArgumentException
+	/*
+### Generated Output for `TestTooling2`
+When run on your `TestTooling2` example, `ClassTool` produces:
+	 * **Key Order:** `i` (`int`), `j` (`String`), `getL()` (`String`), `getD()` (`double`)—preserving declaration order because all four default to `order = 0`.
+	 * **Injected Header:** `public class TestTooling2 implements Comparable<TestTooling2>, java.io.Externalizable {`
+	 * **Injected Members:** `serialVersionUID = 1L`, `public TestTooling2() {}`, `compareTo(TestTooling2 o)`, `writeExternal(ObjectOutput out)`, and `readExternal(ObjectInput in)`.
 	 */
-	private static void preprocess(String s) {
-		if(DEBUG)
-			//System.out.println(cnt+" parse:"+s);
-			System.out.println(fileLines.size()+" parse:"+s);
 
-			if(serialVerLine == -1) {
-				serialVerPos = s.indexOf("serialVersionUID");
-				if(serialVerPos != -1)
-					serialVerLine = fileLines.size();//cnt;
-			}
-			if(classLine == -1) {
-				classPosEnd = s.indexOf("{");
-				if(classPosEnd != -1) {
-					classLine = fileLines.size(); //cnt;
-				}
-			}
-			//cnt++;
-	}
-	
-	/**
-	 * Parse array of inline comments interspersed with valid code.
-	 * Maintain length of actual line, skipping comment chunks, adding offset to valid parse elements
-	 * @param s
-	 * @throws IOException
-	 * @throws IllegalArgumentException
+	/*
+One Edge Case to Guard Against
+If someone annotates a @ComparisonOrderMethod that takes parameters or returns void, this.methodName() will fail during the compilation step. You can validate that during the AST scan:
+java
+if (order != null) {
+    if (!execElem.getParameters().isEmpty() || execElem.getReturnType().getKind() == TypeKind.VOID) {
+        throw new IllegalArgumentException("@ComparisonOrderMethod requires a non-void, zero-arg method: " + execElem.getSimpleName());
+    }
+    keys.add(new KeyTarget(execElem.getSimpleName().toString() + "()", execElem.getReturnType(), order, declCounter++));
+}
 	 */
-	private static void preprocess(List<String> ss) {
-		int ccnt = 0;
-		for(String s: ss) {
-			if(DEBUG)
-				//System.out.println(cnt+" parse:"+s);
-				System.out.println(fileLines.size()+" parse:"+s);
-			if(s.startsWith("/*")) {
-				ccnt += s.length();
-				continue;
-			}
-			if(serialVerLine == -1) {
-				serialVerPos = s.indexOf("serialVersionUID");
-				if(serialVerPos != -1)
-					//serialVerLine = cnt;
-					serialVerLine = fileLines.size();
-			}
-			if(classLine == -1) {
-				classPosEnd = s.indexOf("{");
-				if(classPosEnd != -1) {
-					classPosEnd += ccnt;
-					//classLine = cnt;
-					classLine = fileLines.size();
-				}
-			}
-			ccnt += s.length();
-		}
-		//cnt++;
-	}
-	
-	private static void postprocess() {
-		if(classPosEnd == -1) {
-			throw new IllegalArgumentException("Can't find end of class declaration");
-		}
-
-	}
-	
-	/**
-	 * Find the last curl brace of class declaration to place our compareTo method
-	 * If we cant find it, exit, if found, set lineLast variable at that line -1
+	/*
+1. this.getL() and o.getL() are both evaluated and passed as the first two arguments to Objects.compare(a, b, comparator).
+2. If both return null, Objects.compare immediately returns 0 without calling the comparator.
+3. If one returns null and the other is non-null, Comparator.nullsFirst(...) orders the null value before the non-null value (-1 or 1) without throwing a NullPointerException.
+4. If both return non-null values (like two Strings), Comparator.naturalOrder() invokes this.getL().compareTo(o.getL()).
 	 */
-	private static void findLastLine() {
-		// find last curly in file for location of compareTo if necessary
-		lineLast = fileLines.size()-1;
-		while(lineLast > 0) {
-			if(fileLines.get(lineLast).contains("}"))
-				break;
-			--lineLast;
-		}
 
-		if(lineLast <= 0) {
-			System.out.println("System could not locate last curly brace of class declaration, will exit..");
-			System.exit(1);
-		}
-	}
-	/**
-	 * Read and parse, if we detect comment embedded, send to method to parse and return array of
-	 * elements interspersed with comments. Pattern is to preprocess/add to list since
-	 * we use progressive size of list to designate current line position
-	 * @param javaFile
-	 * @return
-	 * @throws IOException
+	/*
+To enforce that boundary cleanly at compile/tool time inside ClassTool, you can add a quick type check during the analyze() phase so invalid return types fail with a clear diagnostic message instead of a confusing javac error later:
 	 */
-	private static void readLines(String javaFile) throws IOException {
-		BufferedReader reader;
-		String parseLine;
-		boolean commentBlk = false;
+	private static void validateComparableType(Trees trees, JavacTask task, TypeMirror type, String targetName) {
+		if (type.getKind().isPrimitive()) return;
 
-		reader = new BufferedReader(new FileReader(javaFile));
-		String line = reader.readLine();
-		while (line != null) {
-			if(commentBlk) {
-				if(line.contains("*/")) {
-					commentBlk = false;
-					parseLine = line.substring(line.indexOf("*/")+2);
-					preprocess(parseLine);
-				}
-				//lines.add(line);
-				fileLines.add(line);
-				line = reader.readLine();
-				continue;
-			}
-			if(line.contains("/*") && line.contains("*/")) {
-				// if the number of starting comment blocks greater than ending comments blocks, commentBlk true
-				// because we can end a comment on this line, then proceed to include another blocked comment
-				if(occurrences(line,"/*") > occurrences(line,"*/"))
-					commentBlk = true;
-				//parseLine = line.substring(0,line.indexOf("/*"))+line.substring(line.indexOf("*/")+2);
-				List<String> cmts = parseAllInlineComments(line);
-				preprocess(cmts);
-				//lines.add(line);
-				fileLines.add(line);
-				line = reader.readLine();
-				continue;
-			}
-			if(line.contains("/*")) {
-				parseLine = line.substring(0,line.indexOf("/*"));
-				preprocess(parseLine);
-				commentBlk = true;
-				//lines.add(line);
-				fileLines.add(line);
-				line = reader.readLine();
-				continue;
-			}
-			if(line.contains("//")) {
-				parseLine = line.substring(0,line.indexOf("//"));
-				preprocess(parseLine);
-				//lines.add(line);
-				fileLines.add(line);
-				line = reader.readLine();
-			}
-			// read next line
-			//lines.add(line);
-			preprocess(line);
-			if(line.startsWith("package")) {
-				packLine = fileLines.size();
-				pack = line;
-				line = "import "+line.substring(7,line.indexOf(";"))+".*;";
-			}
-			fileLines.add(line);
-			line = reader.readLine();
-		}
-		reader.close();
-		//return lines;
-	}
-	
-	private static void writeLines(String javaFile) throws IOException {
-		BufferedWriter writer = new BufferedWriter(new FileWriter(javaFile));
-		for(String s: fileLines){
-			if(!s.endsWith("\r\n")) {
-				if(DEBUG)
-					System.out.print(s+"\r\n");
-				writer.write(s+"\r\n");
-			} else {
-				if(DEBUG)
-					System.out.print(s);
-				writer.write(s);
-			}
-		}
-		writer.flush();
-		writer.close();
-	}
-	
-	/**
-	 * Parse all the inline comments in this line
-	 * @param line
-	 * @return
-	 */
-	private static List<String> parseAllInlineComments(String line) {
-		int ccnt = 0;
-		int ccnt2 = 0;
-		int dcnt = 0;
-		ArrayList<String> list = new ArrayList<String>();
-		while(ccnt != -1) {
-			ccnt = line.indexOf("/*",dcnt);
-			if(ccnt != -1) {
-				list.add(line.substring(dcnt,ccnt));
-				ccnt2 = line.indexOf("*/",ccnt+2);
-				if(ccnt2 != -1) {
-					dcnt = ccnt2+2;
-					list.add(line.substring(ccnt,ccnt2+2));
-				}
-			} else {
-				if(ccnt2 > 0 && ccnt2+3 <= line.length())
-					list.add(line.substring(ccnt2+2));
-			}
-		}
-		if(DEBUG)
-			Arrays.toString(list.toArray());
-		return list;
-	}
-	
-	static int occurrences(String str, String substr) {
-		int occurrences = 0;
-		int index = str.indexOf(substr);
-		while (index != -1) {
-			occurrences++;
-			index = str.indexOf(substr, index + 1);
-		}
-		return occurrences;
-	}
-	
-	private static Class compile(String javaFileName) {
-	  try {
-		File javaFile = new File(javaFileName);
-        DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<JavaFileObject>();
-        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-        StandardJavaFileManager fileManager = compiler.getStandardFileManager(diagnostics, null, null);
+		var elements = task.getElements();
+		var types = task.getTypes();
+		TypeElement comparableElem = elements.getTypeElement("java.lang.Comparable");
+		// Check raw Comparable assignability (covers String, Integer, UUID, custom Comparable<T>, etc.)
+		TypeMirror rawComparable = types.erasure(comparableElem.asType());
 
-        // This sets up the class path that the compiler will use.
-        // I've added the .jar file that contains the DoStuff interface within in it...
-        List<String> optionList = new ArrayList<String>();
-        optionList.add("-classpath");
-        optionList.add(System.getProperty("java.class.path") + ";./");
-
-        Iterable<? extends JavaFileObject> compilationUnit
-            = fileManager.getJavaFileObjectsFromFiles(Arrays.asList(javaFile));
-        JavaCompiler.CompilationTask task = compiler.getTask(
-          null, 
-          fileManager, 
-          diagnostics, 
-          optionList, 
-          null, 
-          compilationUnit);
-
-        if(task.call()) {
-        	// Load and execute
-        	// Create a new custom class loader, pointing to the directory that contains the compiled
-        	// classes, this should point to the top of the package structure!
-        	URLClassLoader classLoader = new URLClassLoader(new URL[]{new File("./").toURI().toURL()});
-        	// Load the class from the classloader by name....
-        	String javaPackage = javaFileName.substring(0,javaFileName.indexOf(".")).replaceAll("/",".");
-        	Class<?> loadedClass = classLoader.loadClass(javaPackage);
-        	// Create a new instance...this requires default ctor explicit
-        	//return loadedClass.newInstance();
-        	fileManager.close();
-        	return loadedClass;
-          /************************************************************************************************* Load and execute **/
-        } else {
-          for (Diagnostic<? extends JavaFileObject> diagnostic : diagnostics.getDiagnostics()) {
-            System.out.format("Error on line %d in %s%n",
-                diagnostic.getLineNumber(),
-                diagnostic.getSource().toUri());
-          }
-        }
-        fileManager.close();
-      } catch (IOException | ClassNotFoundException exp) {//| InstantiationException | IllegalAccessException exp) {
-        exp.printStackTrace();
-      }
-	  throw new RuntimeException("There was an error in the source Java that prevented suggessful intermediate compilation, see above");
+		if (!types.isAssignable(types.erasure(type), rawComparable)) {
+			throw new IllegalArgumentException(
+					"Comparison target '" + targetName + "' returns " + type + ", which does not implement Comparable.");
+		}
 	}
+
 }
